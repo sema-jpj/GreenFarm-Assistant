@@ -1,0 +1,1637 @@
+[23-Jul-26 1:49 PM] 267225 Morsalin: #include <Arduino.h>
+#include <WiFi.h>
+#include <Firebase_ESP_Client.h>
+#include <addons/TokenHelper.h>
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#include <BLE2902.h>
+#include <BluetoothSerial.h>
+#include <time.h>
+#include <Preferences.h>
+#include <DHT.h> 
+
+// --- হার্ডওয়্যার অবজেক্টস ---
+DHT dht(4, DHT11); // DHT_PIN 4, DHT_TYPE DHT11
+BluetoothSerial SerialBT;
+Preferences prefs;
+FirebaseData fbdo;
+FirebaseAuth auth;
+FirebaseConfig config;
+BLECharacteristic *notifyChar = nullptr;
+
+// --- পিন ও কনস্ট্যান্টস ---
+#define MOTOR_PIN 26
+#define PLANT_MOTOR_PIN 27
+#define RED_LED_PIN 14 
+#define YELLOW_LED_PIN 12 
+#define GREEN_LED_PIN 13 
+#define MOISTURE_PIN 34
+#define RAIN_PIN 35
+#define TRIG_PIN 33
+#define ECHO_PIN 32
+
+const float TANK_MAX_DEPTH = 8.35; 
+const float TANK_MIN_DEPTH = 2.0; 
+
+#define SERVICE_UUID        "12345678-1234-1234-1234-1234567890ab"
+#define CHAR_WRITE_UUID     "abcd1234-5678-1234-5678-abcdef123456"
+#define CHAR_NOTIFY_UUID    "dcba4321-5678-1234-5678-abcdef123456"
+
+#define API_KEY "AIzaSyCPEegovzqX01KNu3JXYPz8y5NhxWAhJCY"
+#define FIREBASE_PROJECT_ID "tidal-nova-448617-k2"
+#define DATABASE_URL "https://tidal-nova-448617-k2-default-rtdb.firebaseio.com/"
+#define USER_EMAIL "md5340345@gmail.com"
+#define USER_PASSWORD "123456789"
+
+// --- ডিভাইস ও নেটওয়ার্ক স্টেট ---
+String deviceId = "";
+String fullData = "";
+bool wifiBefore = false;
+bool onlineSent = false;
+bool bluetoothActive = false;
+bool timeSynced = false; 
+bool firebaseInitialized = false;
+
+// --- মোটর ও সেন্সর স্টেট ---
+bool groundMotorState = false;   
+float globalWaterLevel = 0.0;     
+bool isAutoSchedule = false;
+bool plantManualState = false; 
+bool plantAutoRunning = false; 
+unsigned long plantOffTime = 0;
+int lastRunMinute = -1; 
+
+// --- টাইমিং ও ওয়াচডগ ---
+unsigned long lastFirebaseResponse = 0;
+unsigned long lastCommandCheckTime = 0;
+unsigned long lastTelemetryTime = 0;
+const unsigned long offlineThreshold = 30000; // ৩০ সেকেন্ড
+const unsigned long COMMAND_INTERVAL = 2000; 
+const unsigned long TELEMETRY_INTERVAL = 15000; 
+
+// --- সেন্সর থ্রেশহোল্ড ও হিস্টোরি ---
+float lastTemp = 0.0;
+float lastHumidity = 0.0;
+float lastMoisture = 0.0;
+const float TEMP_THRESHOLD = 0.2;
+const float HUMIDITY_THRESHOLD = 0.5;
+const float MOISTURE_THRESHOLD = 1.0;
+
+float lastSentWaterLevel = -1.0;
+unsigned long lastRealtimeWaterUpdate = 0;
+const unsigned long realtimeWaterInterval = 30000;
+
+unsigned long lastOnlineUpdate = 0;
+bool lastOnlineState = false;
+
+void updatePlantMotorStatus(bool status);
+void updateGroundMotorStatus(bool status); 
+void updateSensorData(int moisturePct, int rainPct, float waterLevel, float temp, float humidity, String statusMsg);
+void pushNotificationToFirestore(String title, String body, String type);
+void checkMotorStatus();
+void checkPlantAutoScheduleStatus();
+void checkPlantMotorCommands();
+void sendTelemetryAndHeartbeat();
+void runLocalSafetyLogic();
+void checkRealtimeWaterLevel(); 
+void updateTrafficLights(); 
+void checkTimeSync();
+void connectToSavedWiFi();
+void processCommand(String cmd);
+
+
+// ---------------- Firestore Online Status ----------------
+void updateOnlineStatus(bool status) {
+
+if(
+deviceId==""
+){
+return;
+}
+
+
+// একই status ৩০ সেকেন্ডের মধ্যে আবার send করবে না
+if(
+
+status
+==
+lastOnlineState
+
+&&
+
+millis()
+
+-
+
+lastOnlineUpdate
+
+<
+
+30000
+
+){
+
+return;
+
+}
+
+
+// Firebase ready না হলে exit
+if(
+!Firebase.ready()
+){
+
+Serial.println(
+"❌ Firebase Not Ready"
+);
+
+return;
+
+}
+
+
+// Time sync না হলে exit
+if(
+!timeSynced
+){
+
+Serial.println(
+"❌ Time Not Synced"
+);
+
+return;
+
+}
+
+
+String path=
+"Devices/"
++
+deviceId;
+
+FirebaseJson doc;
+
+
+// Connected status
+doc.set(
+"fields/connected/booleanValue",
+status
+);
+
+
+// Timestamp
+time_t now=
+time(nullptr);
+
+struct tm t;
+
+gmtime_r(
+&now,
+&t);
+
+char ts[30];
+
+strftime(
+ts,
+sizeof(ts),
+"%Y-%m-%dT%H:%M:%SZ",
+&t
+);
+
+doc.set(
+"fields/last_seen/timestampValue",
+ts
+);
+
+
+Serial.println(
+"Updating: "
++
+path
+);
+
+
+bool ok=
+Firebase.Firestore.patchDocument(
+
+&fbdo,
+
+FIREBASE_PROJECT_ID,
+
+"",
+
+path.c_str(),
+
+doc.raw(),
+
+"connected,last_seen"
+
+);
+
+
+if(
+ok
+){
+[23-Jul-26 1:49 PM] 267225 Morsalin: Serial.println(
+status
+?
+"🟢 Online Updated"
+:
+"🔴 Offline Updated"
+);
+
+
+// watchdog reset
+lastFirebaseResponse=
+millis();
+
+
+// anti spam
+lastOnlineUpdate=
+millis();
+
+lastOnlineState=
+status;
+
+}
+else
+{
+
+Serial.print(
+"❌ update fail -> "
+);
+
+Serial.println(
+fbdo.errorReason()
+);
+
+
+// fail হলে state update করবে না
+lastFirebaseResponse=
+millis();
+
+}
+
+}
+// ---------------- BLE NOTIFY ----------------
+void notifyBLE(String msg) {
+
+  Serial.println(
+    "BLE -> " + msg
+  );
+
+  if (
+      notifyChar
+      !=
+      nullptr
+     ) {
+
+    notifyChar->setValue(
+      msg.c_str()
+    );
+
+    notifyChar->notify();
+  }
+
+  if (
+
+      bluetoothActive
+
+      &&
+
+      SerialBT.hasClient()
+
+     ) {
+
+    SerialBT.println(
+      msg
+    );
+  }
+}
+
+
+
+// ---------------- BLE CALLBACK ----------------
+class MyCallbacks
+:
+public BLECharacteristicCallbacks {
+
+void onWrite(
+BLECharacteristic *pChar
+) override {
+
+String value =
+String(
+pChar
+->
+getValue()
+.
+c_str()
+);
+
+for (
+
+int i=0;
+
+i<value.length();
+
+i++
+
+) {
+
+char c =
+value[i];
+
+if (
+c
+==
+'\n'
+) {
+
+fullData.trim();
+
+if (
+fullData.length()
+
+
+
+) {
+
+processCommand(
+fullData
+);
+
+}
+
+fullData =
+"";
+}
+
+else {
+
+fullData += c;
+
+}
+
+}
+
+}
+};
+
+
+
+
+// ---------------- COMMAND ENGINE ----------------
+void processCommand(String cmd) {
+
+    cmd.trim();
+
+    Serial.println(
+        "CMD -> " +
+        cmd
+    );
+
+    // WIFI SAVE
+    if (
+        cmd.startsWith("WIFI:")
+    ) {
+
+        int comma =
+        cmd.indexOf(',');
+
+        if (
+            comma == -1
+        ) {
+
+            notifyBLE(
+                "WIFI:INVALID"
+            );
+
+            return;
+        }
+
+        String ssid =
+        cmd.substring(
+            5,
+            comma
+        );
+
+        String pass =
+        cmd.substring(
+            comma + 1
+        );
+
+        ssid.trim();
+        pass.trim();
+
+        prefs.begin(
+            "wifi",
+            false
+        );
+
+        prefs.putString(
+            "ssid",
+            ssid
+        );
+
+        prefs.putString(
+            "pass",
+            pass
+        );
+
+        prefs.end();
+
+        notifyBLE(
+            "STATUS:CONNECTING"
+        );
+
+        connectToSavedWiFi();
+
+        return;
+    }
+
+
+    // =========================
+    // GROUND MOTOR ON
+    // SUPPORT: MOTOR_ON + GROUND_ON
+    // =========================
+    if (
+        cmd == "MOTOR_ON"
+        
+        cmd == "GROUND_ON"
+    ) {
+
+        if (
+            globalWaterLevel >= 95
+        ) {
+
+            notifyBLE(
+                "MOTOR:REJECTED_TANK_FULL"
+            );
+
+            return;
+        }
+
+        groundMotorState =
+        true;
+
+        digitalWrite(
+            MOTOR_PIN,
+            LOW
+        );
+
+        notifyBLE(
+            "MOTOR:ON"
+        );
+
+        if (
+            WiFi.status() == WL_CONNECTED
+            &&
+            Firebase.ready()
+        ) {
+
+            updateGroundMotorStatus(
+                true
+            );
+        }
+
+        return;
+    }
+
+
+    // =========================
+    // GROUND MOTOR OFF
+    // SUPPORT: MOTOR_OFF + GROUND_OFF
+    // =========================
+    if (
+        cmd == "MOTOR_OFF"
+        
+        cmd == "GROUND_OFF"
+    ) {
+
+        groundMotorState =
+        false;
+
+        digitalWrite(
+            MOTOR_PIN,
+            HIGH
+        );
+
+        notifyBLE(
+            "MOTOR:OFF"
+        );
+
+        if (
+            WiFi.status() == WL_CONNECTED
+            &&
+            Firebase.ready()
+        ) {
+
+            updateGroundMotorStatus(
+                false
+            );
+        }
+
+        return;
+    }
+
+
+    // =========================
+    // PLANT ON
+    // =========================
+    if (
+        cmd == "PLANT_ON"
+    ) {
+
+        plantManualState =
+        true;
+
+        digitalWrite(
+            PLANT_MOTOR_PIN,
+            LOW
+        );
+
+        notifyBLE(
+            "PLANT:ON"
+        );
+
+        if (
+            WiFi.status() == WL_CONNECTED
+            &&
+            Firebase.ready()
+        ) {
+
+            updatePlantMotorStatus(
+                true
+            );
+        }
+
+        return;
+    }
+[23-Jul-26 1:49 PM] 267225 Morsalin: // =========================
+    // PLANT OFF
+    // =========================
+    if (
+        cmd == "PLANT_OFF"
+    ) {
+
+        plantManualState =
+        false;
+
+        digitalWrite(
+            PLANT_MOTOR_PIN,
+            HIGH
+        );
+
+        notifyBLE(
+            "PLANT:OFF"
+        );
+
+        if (
+            WiFi.status() == WL_CONNECTED
+            &&
+            Firebase.ready()
+        ) {
+
+            updatePlantMotorStatus(
+                false
+            );
+        }
+
+        return;
+    }
+
+
+    notifyBLE(
+        "UNKNOWN_COMMAND"
+    );
+}
+
+//⏰ ---------------- NON-BLOCKING TIME SYNC ----------------
+bool timeSyncStarted = false;
+
+void checkTimeSync() {
+
+    if (timeSynced)
+        return;
+
+    // একবারই NTP start করবে
+    if (!timeSyncStarted) {
+
+        Serial.println("⏳ Starting NTP Sync...");
+
+        configTime(
+            21600, // UTC+6
+            0,
+            "time.google.com",
+            "pool.ntp.org",
+            "time.windows.com"
+        );
+
+        timeSyncStarted = true;
+    }
+
+    static unsigned long lastCheck = 0;
+
+    // প্রতি ২ সেকেন্ডে একবার চেক
+    if (millis() - lastCheck < 2000)
+        return;
+
+    lastCheck = millis();
+
+    time_t now = time(nullptr);
+
+    if (now > 1750000000) {
+
+        timeSynced = true;
+
+        struct tm timeinfo;
+
+        if (getLocalTime(&timeinfo)) {
+            Serial.printf(
+                "⏰ Time Synced: %02d:%02d:%02d\n",
+                timeinfo.tm_hour,
+                timeinfo.tm_min,
+                timeinfo.tm_sec
+            );
+        } else {
+            Serial.println("⏰ Time Synced!");
+        }
+
+    } else {
+
+        Serial.println("❌ Time Not Synced");
+
+    }
+}
+// 🌐 ---------------- WI-FI CONNECTION MANAGMENT ----------------
+void connectToSavedWiFi() {
+
+prefs.begin(
+"wifi",
+true
+);
+
+String ssid=
+prefs.getString(
+"ssid",
+""
+);
+
+String pass=
+prefs.getString(
+"pass",
+""
+);
+
+prefs.end();
+
+if(
+ssid==""
+){
+
+Serial.println(
+"⚠️ No Saved WiFi"
+);
+
+return;
+
+}
+
+
+// NTP reset (নতুন WiFi connect এর জন্য)
+timeSyncStarted=false;
+timeSynced=false;
+
+
+WiFi.disconnect(
+true,
+true
+);
+
+delay(500);
+
+WiFi.mode(
+WIFI_STA
+);
+
+WiFi.setSleep(
+WIFI_PS_NONE
+);
+
+WiFi.begin(
+ssid.c_str(),
+pass.c_str()
+);
+
+Serial.println(
+"🌐 Connecting: "
++
+ssid
+);
+
+}
+// ---------------- Firebase ----------------
+void initFirebase() {
+
+  if (
+      firebaseInitialized
+      &&
+      Firebase.ready()
+     ) {
+    return;
+  }
+
+  Serial.println(
+    "🔥 Initializing Firebase..."
+  );
+
+  
+
+  delay(500);
+
+  config.api_key =
+  API_KEY;
+
+  config.database_url =
+  DATABASE_URL;
+
+  auth.user.email =
+  USER_EMAIL;
+
+  auth.user.password =
+  USER_PASSWORD;
+
+  config.token_status_callback =
+  tokenStatusCallback;
+
+  config.timeout.serverResponse =
+  10000;
+
+  Firebase.begin(
+    &config,
+    &auth
+  );
+
+  Firebase.reconnectWiFi(
+    true
+  );
+
+  fbdo.setBSSLBufferSize(
+    8192,
+    2048
+  );
+
+  fbdo.setResponseSize(
+    4096
+  );
+
+  firebaseInitialized =
+  true;
+
+  Serial.println(
+    "✅ Firebase Ready"
+  );
+}
+
+// 🚀 ---------------- NON-BLOCKING FIREBASE MANAGER ----------------
+void handleFirebaseTasks() {
+  if (!Firebase.ready()) return;
+  lastFirebaseResponse =
+  millis();
+
+  unsigned long currentMillis = millis();
+  static int taskStep = 0;
+  static unsigned long lastTaskTime = 0;
+  const unsigned long TASK_STAGGER_INTERVAL = 3000; // প্রতি ১.৫ সেকেন্ডে মাত্র ১টি করে রিকোয়েস্ট যাবে
+
+  // ৩টি ভারী ফায়ারস্টোর রিকোয়েস্টকে আলাদা আলাদা সময়ে ভাগ (Stagger) করা হলো
+  if (currentMillis - lastTaskTime > TASK_STAGGER_INTERVAL) {
+    lastTaskTime = currentMillis;
+    lastFirebaseResponse = currentMillis; // ওয়াচডগ রিসেট
+
+    switch (taskStep) {
+      case 0:
+        checkMotorStatus(); // ১ নম্বর ডকুমেন্ট চেক
+        taskStep = 1;
+        break;
+        
+      case 1:
+        checkPlantAutoScheduleStatus(); // ২ নম্বর ডকুমেন্ট চেক
+        taskStep = 2;
+        break;
+        
+      case 2:
+        checkPlantMotorCommands(); // ৩ নম্বর ডকুমেন্ট চেক
+        taskStep = 0; // আবার প্রথম থেকে লুপ হবে
+        break;
+    }
+  }
+[23-Jul-26 1:49 PM] 267225 Morsalin: // 🚀 [SMART FILTERING CHECK] প্রতি ২ সেকেন্ড পর পর সেন্সর ডেটা ইভালুয়েট করবে
+  static unsigned long lastSensorCheckTime = 0;
+  if (currentMillis - lastSensorCheckTime >= 2000) {
+    lastSensorCheckTime = currentMillis;
+    sendTelemetryAndHeartbeat(); 
+  }
+}
+
+// ---------------- STAGE FUNCTION IMPLEMENTATIONS ----------------
+void checkMotorStatus() {
+  String path = "Commands/" + deviceId;
+  if (Firebase.Firestore.getDocument(&fbdo, FIREBASE_PROJECT_ID, "", path.c_str())) {
+    String payload = fbdo.payload();
+    int fieldIndex = payload.indexOf("\"ground_motor\"");
+
+    if (fieldIndex != -1) {
+      bool newState = (payload.indexOf("\"booleanValue\": true", fieldIndex) != -1);
+      if (newState != groundMotorState) {
+        if (newState && globalWaterLevel >= 95.0) {
+          updateGroundMotorStatus(false); 
+          notifyBLE("MOTOR:REJECTED_TANK_FULL");
+        } else {
+          groundMotorState = newState;
+          digitalWrite(MOTOR_PIN, groundMotorState ? LOW : HIGH);
+          notifyBLE(groundMotorState ? "MOTOR:ON" : "MOTOR:OFF");
+        }
+      }
+    }
+  }
+}
+
+void checkPlantAutoScheduleStatus() {
+  String devicePath = "Devices/" + deviceId;
+  if (Firebase.Firestore.getDocument(&fbdo, FIREBASE_PROJECT_ID, "", devicePath.c_str())) {
+    String payload = fbdo.payload();
+    int idx = payload.indexOf("\"auto_schedule\"");
+    if (idx != -1) {
+      isAutoSchedule = (payload.indexOf("\"booleanValue\": true", idx) != -1);
+    }
+  }
+}
+
+void checkPlantMotorCommands() {
+  if (isAutoSchedule) {
+    if (!timeSynced) return; 
+
+    time_t now = time(nullptr);
+    struct tm timeinfo;
+    localtime_r(&now, &timeinfo); 
+
+    int currentHr = timeinfo.tm_hour % 12;
+    if (currentHr == 0) currentHr = 12;
+    int currentMn = timeinfo.tm_min;
+    String ampmStr = (timeinfo.tm_hour >= 12) ? "PM" : "AM";
+    
+    char dayBuf[10];
+    strftime(dayBuf, sizeof(dayBuf), "%a", &timeinfo);
+    String today = String(dayBuf);
+
+    if (!plantAutoRunning && currentMn != lastRunMinute) {
+      String schedulePath = "Schedules/" + deviceId;
+      if (Firebase.Firestore.getDocument(&fbdo, FIREBASE_PROJECT_ID, "", schedulePath.c_str())) {
+        String payload = fbdo.payload();
+
+        bool dayMatch  = (payload.indexOf(today) != -1);
+        bool hourMatch = (payload.indexOf("\"" + String(currentHr) + "\"") != -1);
+        bool minMatch  = (payload.indexOf("\"" + String(currentMn) + "\"") != -1);
+        bool ampmMatch = (payload.indexOf(ampmStr) != -1);
+
+        if (dayMatch && hourMatch && minMatch && ampmMatch) {
+          int durationSec = 60; 
+          int durIdx = payload.indexOf("durationSecond");
+          if (durIdx != -1) {
+            int start = payload.indexOf("\"", payload.indexOf(":", durIdx)) + 1;
+            int end   = payload.indexOf("\"", start);
+            if (start > 0 && end > start) {
+              durationSec = payload.substring(start, end).toInt();
+            }
+          }
+          if (durationSec <= 0) durationSec = 60;
+
+          digitalWrite(PLANT_MOTOR_PIN, LOW);
+          plantAutoRunning = true;
+          lastRunMinute = currentMn; 
+          plantOffTime = millis() + (durationSec * 1000);
+          
+          updatePlantMotorStatus(true);
+          notifyBLE("PLANT:ON");
+        }
+      }
+    }
+  } 
+  else {
+    String path = "PlantMotor/" + deviceId;
+    if (Firebase.Firestore.getDocument(&fbdo, FIREBASE_PROJECT_ID, "", path.c_str())) {
+      String payload = fbdo.payload();
+      int fieldIndex = payload.indexOf("\"motor\"");
+
+      if (fieldIndex != -1) {
+        bool newState = (payload.indexOf("\"booleanValue\": true", fieldIndex) != -1);
+        if (newState != plantManualState) {
+          plantManualState = newState;
+          digitalWrite(PLANT_MOTOR_PIN, plantManualState ? LOW : HIGH);
+          notifyBLE(plantManualState ? "PLANT:ON" : "PLANT:OFF");
+        }
+      }
+    }
+    lastRunMinute = -1; 
+  }
+}
+
+// 🚀 SMART ENGINE: ডেটা পরিবর্তন হলে অথবা ৫ সেকেন্ড পর পর এক্সিকিউট হবে
+void sendTelemetryAndHeartbeat() {
+  unsigned long currentMillis = millis();
+[23-Jul-26 1:49 PM] 267225 Morsalin: int rawMoisture = analogRead(MOISTURE_PIN);
+  int rawRain = analogRead(RAIN_PIN);
+  
+  digitalWrite(TRIG_PIN, LOW); delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH); delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+  long duration = pulseIn(ECHO_PIN, HIGH, 26000);
+  
+  float waterLevel = 0.0;
+  if (duration != 0) {
+    float distance = duration * 0.034 / 2;
+    waterLevel = constrain(((TANK_MAX_DEPTH - distance) / (TANK_MAX_DEPTH - TANK_MIN_DEPTH)) * 100.0, 0.0, 100.0);
+    globalWaterLevel = waterLevel; 
+  }
+  lastSentWaterLevel = waterLevel; 
+
+  float temp = dht.readTemperature();
+  float humidity = dht.readHumidity();
+  if (isnan(temp)) temp = 28.0;
+  if (isnan(humidity)) humidity = 65.0;
+
+  int moisturePct = constrain(map(rawMoisture, 4095, 1000, 0, 100), 0, 100);
+  int rainPct = constrain(map(rawRain, 4095, 1000, 0, 100), 0, 100);
+
+  // 🔍 স্মার্ট ফিল্টারিং কন্ডিশন চেক (Absolute Change Calibration)
+  bool tempChanged = abs(temp - lastTemp) >= TEMP_THRESHOLD;
+  bool humidChanged = abs(humidity - lastHumidity) >= HUMIDITY_THRESHOLD;
+  bool moistureChanged = abs((float)moisturePct - lastMoisture) >= MOISTURE_THRESHOLD;
+  
+  // হার্টবিট টাইমার চেক (৫ সেকেন্ড পার হয়ে গেছে কি না)
+  bool timeoutReached = (currentMillis - lastTelemetryTime >= TELEMETRY_INTERVAL);
+
+  // কোনো ভ্যালু পরিবর্তন হলে অথবা ৫ সেকেন্ড অতিবাহিত হলে ফায়ারস্টোরে পুশ হবে
+  if (tempChanged  humidChanged  moistureChanged  timeoutReached) {
+    
+    String systemStatus = "System running normally";
+    if (moisturePct > 50) {
+      systemStatus = (temp > 35.0) ? "Prochur gorom thakleo mati veja, tai sech bondho ache" : "Mati veja ache, tai sech bondho ache";
+    } else if (rainPct >= 50) {
+      systemStatus = "Mati shukna kintu bristi hoche, tai sech skip kora holo";
+    } else {
+      systemStatus = (temp < 22.0) ? "Shitkal/Thanda abohawa o mati shukna, tai sech cholche" : "Mati shukna ebong bristi 50% er niche, tai sech cholche";
+    }
+
+    // ফায়ারস্টোরে পুশ এবং অনলাইন ফ্ল্যাগ অন করা
+    updateSensorData(moisturePct, rainPct, waterLevel, temp, humidity, systemStatus);
+    updateOnlineStatus(true);
+    
+    Serial.println("🚀 [Smart Filter Engine] Telemetry synced to Firestore!");
+
+    // তুলনার জন্য ভ্যারিয়েবলগুলো কারেন্ট ভ্যালু দিয়ে আপডেট করে দেওয়া হলো
+    lastTemp = temp;
+    lastHumidity = humidity;
+    lastMoisture = (float)moisturePct;
+    lastTelemetryTime = currentMillis; // টাইমার রিসেট
+  }
+}
+
+// ---------------- DELTA-BASED REALTIME WATER ENGINE ----------------
+void checkRealtimeWaterLevel() {
+  static unsigned long lastReadTime = 0;
+  if (millis() - lastReadTime < 2000) return; 
+  lastReadTime = millis();
+
+  digitalWrite(TRIG_PIN, LOW); delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH); delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+  long duration = pulseIn(ECHO_PIN, HIGH, 26000);
+  
+  float currentWaterLevel = 0.0;
+  if (duration != 0) {
+    float distance = duration * 0.034 / 2;
+    currentWaterLevel = constrain(((TANK_MAX_DEPTH - distance) / (TANK_MAX_DEPTH - TANK_MIN_DEPTH)) * 100.0, 0.0, 100.0);
+    globalWaterLevel = currentWaterLevel; 
+  } else {
+    return; 
+  }
+
+  if (abs(currentWaterLevel - lastSentWaterLevel) >= 2.0) {
+    notifyBLE("WATER:" + String(currentWaterLevel, 1));
+
+    if (WiFi.status() == WL_CONNECTED && Firebase.ready() && (millis() - lastRealtimeWaterUpdate > realtimeWaterInterval)) {
+      lastRealtimeWaterUpdate = millis();
+      lastSentWaterLevel = currentWaterLevel; 
+      
+      String path = "PlantMotor/" + deviceId;
+      FirebaseJson doc;
+      doc.set("fields/waterLevel/doubleValue", (double)currentWaterLevel);
+      
+      time_t now = time(nullptr);
+      int64_t timestampMs = (timeSynced && now > 1000000) ? (int64_t)now * 1000 : 0;
+      doc.set("fields/timestamp/integerValue", String(timestampMs));
+      
+      Firebase.Firestore.patchDocument(&fbdo, FIREBASE_PROJECT_ID, "", path.c_str(), doc.raw(), "waterLevel,timestamp");
+    }
+  }
+}
+
+// ---------------- LOCAL SAFETY & AUTOMATION LOGIC ----------------
+void runLocalSafetyLogic() {
+  // ১. প্ল্যান্ট মোটরের শিডিউল কমপ্লিট হওয়া
+  if (pla
+[23-Jul-26 1:49 PM] 267225 Morsalin: ntAutoRunning && millis() > plantOffTime) {
+    digitalWrite(PLANT_MOTOR_PIN, HIGH);
+    plantAutoRunning = false;
+    notifyBLE("PLANT:OFF");
+    if (WiFi.status() == WL_CONNECTED && Firebase.ready()) {
+      updatePlantMotorStatus(false);
+      pushNotificationToFirestore("🌱 সেচ সম্পন্ন", "নির্ধারিত শিডিউল অনুযায়ী প্ল্যান্ট মোটরের সেচ কাজ সম্পন্ন হয়েছে।", "schedule");
+    }
+  }
+
+  static unsigned long lastAutoMotorCheck = 0;
+  if (millis() - lastAutoMotorCheck > 2000) {
+    lastAutoMotorCheck = millis();
+
+    // ২. ট্যাংক ফুল প্রোটেকশন (গ্রাউন্ড মোটর অফ)
+    if (globalWaterLevel >= 95.0 && groundMotorState == true) {
+      groundMotorState = false;
+      digitalWrite(MOTOR_PIN, HIGH);
+      notifyBLE("MOTOR:OFF");
+      if (WiFi.status() == WL_CONNECTED && Firebase.ready()) {
+        updateGroundMotorStatus(false);
+        pushNotificationToFirestore("💧 পানির ট্যাংক পূর্ণ!", "ট্যাংক ৯৫% পূর্ণ হওয়ায় গ্রাউন্ড মোটরটি স্বয়ংক্রিয়ভাবে বন্ধ করা হয়েছে।", "sensor");
+      }
+    }
+    // ৩. ট্যাংক খালি সতর্কতা (গ্রウンド মোটর অন)
+    else if (globalWaterLevel <= 10.0 && globalWaterLevel > 0.0 && groundMotorState == false) {
+      groundMotorState = true;
+      digitalWrite(MOTOR_PIN, LOW);
+      notifyBLE("MOTOR:ON");
+      if (WiFi.status() == WL_CONNECTED && Firebase.ready()) {
+        updateGroundMotorStatus(true);
+        pushNotificationToFirestore("⚠️ পানি সংকটের সতর্কতা", "পানির স্তর ১০% এর নিচে নেমে আসায় গ্রাউন্ড মোটরটি স্বয়ংক্রিয়ভাবে চালু করা হয়েছে।", "sensor");
+      }
+    }
+  }
+
+  static unsigned long lastLocalCheck = 0;
+  if (millis() - lastLocalCheck > 3000) {
+    lastLocalCheck = millis();
+    int moisturePct = constrain(map(analogRead(MOISTURE_PIN), 4095, 1000, 0, 100), 0, 100);
+    int rainPct = constrain(map(analogRead(RAIN_PIN), 4095, 1000, 0, 100), 0, 100);
+
+    // ৪. মাটি ভেজা অথবা বৃষ্টিপাতের কারণে সেচ স্কিপ বা বন্ধ করা
+    if (moisturePct > 50  rainPct >= 50) {
+      if (digitalRead(PLANT_MOTOR_PIN) == LOW) { // যদি প্ল্যান্ট মোটর বর্তমানে রানিং থাকে
+        digitalWrite(PLANT_MOTOR_PIN, HIGH);
+        
+        // নোটিফিকেশনের কারণ নির্ধারণ
+        String title = "🌧 সেচ বন্ধ করা হলো";
+        String body = "মাটিতে পর্যাপ্ত আর্দ্রতা থাকায় প্ল্যান্ট মোটরটি বন্ধ করা হয়েছে।";
+        if (rainPct >= 50) {
+          title = "🌧 বৃষ্টিপাত সনাক্ত হয়েছে";
+          body = "প্রকৃতিতে বৃষ্টিপাত সনাক্ত হওয়ায় প্ল্যান্ট মোটরের সেচ কাজ বন্ধ করা হয়েছে।";
+        }
+
+        plantAutoRunning = false;
+        plantManualState = false;
+        notifyBLE("PLANT:OFF");
+        if (WiFi.status() == WL_CONNECTED && Firebase.ready()) {
+          updatePlantMotorStatus(false);
+          pushNotificationToFirestore(title, body, "sensor");
+        }
+      }
+    }
+  }
+}
+
+// 🚥 ---------------- TRAFFIC LIGHT INDICATOR ENGINE ----------------
+void updateTrafficLights() {
+  if (WiFi.status() != WL_CONNECTED) {
+    digitalWrite(RED_LED_PIN, HIGH);
+    digitalWrite(YELLOW_LED_PIN, LOW);
+    digitalWrite(GREEN_LED_PIN, LOW);
+  } 
+  else {
+    bool isAnyMotorRunning = (digitalRead(MOTOR_PIN) == LOW  digitalRead(PLANT_MOTOR_PIN) == LOW);
+    digitalWrite(RED_LED_PIN, LOW);
+    if (isAnyMotorRunning) {
+      digitalWrite(YELLOW_LED_PIN, LOW);
+      digitalWrite(GREEN_LED_PIN, HIGH);
+    } else {
+      digitalWrite(YELLOW_LED_PIN, HIGH);
+      digitalWrite(GREEN_LED_PIN, LOW);
+    }
+  }
+}
+
+// ---------------- FIREBASE PATCHES ----------------
+void updatePlantMotorStatus(bool status) {
+  if (!Firebase.ready()  deviceId == "") return;
+  String path = "PlantMotor/" + deviceId;
+  FirebaseJson content;
+  content.set("fields/motor/booleanValue", status);
+  Firebase.Firestore.patchDocument(&fbdo, FIREBASE_PROJECT_ID, "", path.c_str(), content.raw(), "motor");
+}
+
+void updateGroundMotorStatus(bool status) {
+  if (!Firebase.ready()  deviceId == "") return;
+  String path = "Commands/" + deviceId;
+  FirebaseJson content;
+  content.set("fields/ground_motor/booleanValue", status);
+  Firebase.Firestore.patchDocument(&fbdo, FIREBASE_PROJECT_ID, "", path.c_str(), content.raw(), "ground_motor");
+}
+[23-Jul-26 1:49 PM] 267225 Morsalin: void updateSensorData(int moisturePct, int rainPct, float waterLevel, float temp, float humidity, String statusMsg) {
+  if (!Firebase.ready()  deviceId == "") return;
+
+  String path = "PlantMotor/" + deviceId;
+  FirebaseJson doc;
+  doc.set("fields/moisture/doubleValue", (double)moisturePct);
+  doc.set("fields/light/doubleValue", (double)rainPct); 
+  doc.set("fields/waterLevel/doubleValue", (double)waterLevel);
+  doc.set("fields/temp/doubleValue", (double)temp);            
+  doc.set("fields/humidity/doubleValue", (double)humidity);     
+  doc.set("fields/statusMessage/stringValue", statusMsg);    
+  
+  time_t now = time(nullptr);
+  int64_t timestampMs = (timeSynced && now > 1000000) ? (int64_t)now * 1000 : 0;
+  doc.set("fields/timestamp/integerValue", String(timestampMs));
+
+  String updateFields = "moisture,light,waterLevel,temp,humidity,statusMessage,timestamp";
+  Firebase.Firestore.patchDocument(&fbdo, FIREBASE_PROJECT_ID, "", path.c_str(), doc.raw(), updateFields.c_str());
+}
+
+
+void pushNotificationToFirestore(String title, String body, String type) {
+  if (!Firebase.ready()  deviceId == ""  !timeSynced) return;
+
+  // বর্তমান সময় জেনারেট করা (ISO 8601 ফরম্যাট)
+  time_t now = time(nullptr);
+  struct tm timeinfo;
+  gmtime_r(&now, &timeinfo);
+  char timestamp[25];
+  strftime(timestamp, sizeof(timestamp), "%Y-%m-%dT%H:%M:%SZ", &timeinfo);
+
+  // Firestore Path: Notifications/deviceId/UserNotifications
+  // এখানে নতুন ডকুমেন্ট তৈরি করতে আমরা Firestore.createDocument ব্যবহার করব
+  String path = "Notifications/" + deviceId + "/UserNotifications";
+
+  FirebaseJson doc;
+  doc.set("fields/title/stringValue", title);
+  doc.set("fields/body/stringValue", body);
+  doc.set("fields/type/stringValue", type);
+  doc.set("fields/read/booleanValue", false);
+  doc.set("fields/timestamp/timestampValue", timestamp);
+  doc.set("fields/userId/stringValue", "unknown_user"); // আপনার সিকিউরিটি রুলস অনুযায়ী পরিবর্তন করতে পারেন
+
+  if (Firebase.Firestore.createDocument(&fbdo, FIREBASE_PROJECT_ID, "", path.c_str(), doc.raw())) {
+    Serial.println("🔔 Notification pushed to Firestore successfully!");
+  } else {
+    Serial.print("❌ Notification push failed: ");
+    Serial.println(fbdo.errorReason());
+  }
+}
+
+// ---------------- SETUP ----------------
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+
+  pinMode(MOTOR_PIN, OUTPUT);
+  pinMode(PLANT_MOTOR_PIN, OUTPUT);
+  
+  pinMode(RED_LED_PIN, OUTPUT);
+  pinMode(YELLOW_LED_PIN, OUTPUT);
+  pinMode(GREEN_LED_PIN, OUTPUT);
+
+  pinMode(MOISTURE_PIN, INPUT);
+  pinMode(RAIN_PIN, INPUT);
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+
+  dht.begin(); 
+  digitalWrite(MOTOR_PIN, HIGH);
+  digitalWrite(PLANT_MOTOR_PIN, HIGH);
+  groundMotorState = false; 
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true); 
+  
+  deviceId = WiFi.macAddress();
+  deviceId.replace(":", "");
+
+  connectToSavedWiFi(); 
+
+
+ 
+Serial.println(
+"Bluetooth Ready"
+);
+
+  BLEDevice::init(
+"GreenFarm_ESP32"
+);
+  BLEServer *server = BLEDevice::createServer();
+  BLEService *service = server->createService(SERVICE_UUID);
+  BLECharacteristic *writeChar = service->createCharacteristic(CHAR_WRITE_UUID, BLECharacteristic::PROPERTY_WRITE);
+  notifyChar = service->createCharacteristic(CHAR_NOTIFY_UUID, BLECharacteristic::PROPERTY_NOTIFY);
+
+  notifyChar->addDescriptor(new BLE2902());
+  writeChar->setCallbacks(new MyCallbacks());
+  service->start();
+  BLEDevice::startAdvertising();
+
+  Serial.println("🚀 Cleaned Engine Core Started. ID: " + deviceId);
+}
+
+// ---------------- MAIN LOOP ----------------
+void loop() {
+
+bool wifiNow =
+(
+WiFi.status()
+==
+WL_CONNECTED
+);
+
+
+// ======================
+// FIRST BOOT → BLE
+// ======================
+if(
+
+!wifiNow
+
+&&
+
+!wifiBefore
+
+&&
+
+!bluetoothActive
+
+){
+
+Serial.println(
+"🌐 WiFi Offline, activating BLE..."
+);
+
+BLEDevice
+::
+getAdvertising()
+->
+start();
+[23-Jul-26 1:49 PM] 267225 Morsalin: btStart();
+
+delay(300);
+
+SerialBT.begin(
+"GreenFarm_ESP32"
+);
+
+bluetoothActive=
+true;
+
+}
+
+
+// ======================
+// WIFI LOST
+// ======================
+if(
+
+!wifiNow
+
+){
+
+if(
+
+wifiBefore
+
+){
+
+Serial.println(
+"❌ WiFi Lost"
+);
+
+wifiBefore=
+false;
+
+
+// NTP reset
+timeSynced=
+false;
+
+timeSyncStarted=
+false;
+
+
+// Firebase reset
+firebaseInitialized=
+false;
+
+fbdo.clear();
+
+
+// BLE ON
+BLEDevice
+::
+getAdvertising()
+->
+start();
+
+
+if(
+
+!bluetoothActive
+
+){
+
+btStart();
+
+delay(300);
+
+SerialBT.begin(
+"GreenFarm_ESP32"
+);
+
+bluetoothActive=
+true;
+
+}
+
+}
+
+
+// reconnect throttle
+static unsigned long retry=
+0;
+
+if(
+
+millis()
+
+-
+
+retry
+
+>
+
+15000
+
+){
+
+retry=
+millis();
+
+
+// only reconnect if not connecting
+if(
+
+WiFi.status()
+
+!=
+
+WL_CONNECTED
+
+){
+
+connectToSavedWiFi();
+
+}
+
+}
+
+}
+
+
+
+// ======================
+// WIFI CONNECTED
+// ======================
+else{
+
+if(
+
+!wifiBefore
+
+){
+
+wifiBefore=
+true;
+
+Serial.println(
+"🌐 WiFi Connected"
+);
+
+
+// BLE OFF
+if(
+
+bluetoothActive
+
+){
+
+SerialBT.end();
+
+delay(300);
+
+btStop();
+
+bluetoothActive=
+false;
+
+}
+
+
+BLEDevice
+::
+getAdvertising()
+->
+stop();
+
+
+// Firebase init
+initFirebase();
+
+lastFirebaseResponse=
+millis();
+
+
+// start sync once
+if(
+
+!timeSyncStarted
+
+){
+
+checkTimeSync();
+
+}
+
+}
+
+
+// NTP retry
+if(
+
+!timeSynced
+
+){
+
+checkTimeSync();
+
+}
+
+
+// heartbeat
+if(
+
+Firebase.ready()
+
+&&
+
+timeSynced
+
+&&
+
+(
+
+millis()
+
+-
+
+lastOnlineUpdate
+
+>
+
+30000
+
+)
+
+){
+
+updateOnlineStatus(
+true
+);
+
+}
+
+
+// Firebase jobs
+if(
+
+Firebase.ready()
+
+){
+
+handleFirebaseTasks();
+
+}
+
+}
+
+
+
+// ======================
+// BT COMMAND
+// ======================
+if(
+
+bluetoothActive
+
+&&
+
+SerialBT.available()
+
+){
+
+String cmd=
+
+SerialBT.readStringUntil(
+'\n'
+);
+
+cmd.trim();
+
+if(
+cmd.length()
+){
+
+processCommand(
+cmd
+);
+
+}
+
+}
+
+
+
+// ======================
+// LOCAL ENGINE
+// ======================
+checkRealtimeWaterLevel();
+
+runLocalSafetyLogic();
+
+updateTrafficLights();
+
+
+
+// ======================
+// FIREBASE WATCHDOG
+// ======================
+if(
+
+wifiBefore
+
+&&
+
+Firebase.ready()
+
+&&
+
+(
+
+millis()
+
+-
+
+lastFirebaseResponse
+
+>
+
+offlineThreshold
+
+)
+
+){
+
+Serial.println(
+"⚠️ Firebase Timeout"
+);
+
+
+// শুধু Firebase reset
+firebaseInitialized=
+false;
+
+fbdo.clear();
+
+delay(500);
+
+initFirebase();
+
+lastFirebaseResponse=
+millis();
+
+}
+
+}
